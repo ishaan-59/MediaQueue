@@ -1,10 +1,15 @@
-from fastapi import FastAPI, UploadFile 
-from uuid import uuid4
+from fastapi import FastAPI, UploadFile, HTTPException
+from fastapi.responses import FileResponse
+from uuid import uuid4, UUID
 from pathlib import Path
 import shutil
+import subprocess
 
 UPLOAD_DIR = Path(__file__).resolve().parent / "data" / "uploads"
 UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
+
+THUMBNAIL_DIR = Path(__file__).resolve().parent / "data" / "thumbnails"
+THUMBNAIL_DIR.mkdir(parents=True, exist_ok=True)
 
 app = FastAPI()
 
@@ -33,3 +38,45 @@ def upload_video(file: UploadFile):
         shutil.copyfileobj(file.file, output)
 
     return {"filename": file.filename, "upload_id": upload_id,"content_type": file.content_type}
+
+
+def generate_thumbnail(upload_id: str):
+    file_ = UPLOAD_DIR / upload_id
+
+    if not file_.is_file():
+        raise FileNotFoundError("Upload not found.")
+    
+    OUTPUT_PATH = THUMBNAIL_DIR / f"{upload_id}.jpg"
+
+    command = ["ffmpeg", "-n", "-ss", "1", "-i", str(file_), "-frames:v", "1", "-update", "1", str(OUTPUT_PATH)]
+
+    subprocess.run(
+        command,
+        check=True,
+        capture_output=True,
+        text=True,
+        timeout=30
+    )
+
+    return OUTPUT_PATH
+
+@app.post("/uploads/{upload_id}/thumbnail")
+def create_thumbnail(upload_id: UUID):
+    try:
+        thumbnail_path = generate_thumbnail(upload_id.hex)
+    except FileNotFoundError:
+        raise HTTPException(status_code=404, detail="Upload not found")
+
+    return {"upload_id": upload_id.hex, "thumbnail_filename": thumbnail_path.name}
+
+@app.get("/uploads/{upload_id}/thumbnail")
+def get_thumbnail(upload_id: UUID):
+    thumbnail_path = THUMBNAIL_DIR / f"{upload_id.hex}.jpg"
+
+    if not thumbnail_path.is_file():
+        raise HTTPException(status_code=404, detail="Thumbnail not found")
+    
+    return FileResponse(
+        path=thumbnail_path,
+        media_type="image/jpeg",
+    )
