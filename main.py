@@ -48,6 +48,9 @@ def generate_thumbnail(upload_id: str):
     
     OUTPUT_PATH = THUMBNAIL_DIR / f"{upload_id}.jpg"
 
+    if OUTPUT_PATH.exists():
+        raise FileExistsError("Thumbnail already exists")
+
     command = ["ffmpeg", "-n", "-ss", "1", "-i", str(file_), "-frames:v", "1", "-update", "1", str(OUTPUT_PATH)]
 
     subprocess.run(
@@ -66,6 +69,8 @@ def create_thumbnail(upload_id: UUID):
         thumbnail_path = generate_thumbnail(upload_id.hex)
     except FileNotFoundError:
         raise HTTPException(status_code=404, detail="Upload not found")
+    except FileExistsError:
+        raise HTTPException(status_code=409, detail="Thumbnail already exists")
 
     return {"upload_id": upload_id.hex, "thumbnail_filename": thumbnail_path.name}
 
