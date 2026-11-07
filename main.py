@@ -21,14 +21,6 @@ def health():
 def welcome():
     return {"message": "functional"}
 
-@app.get("/greet")
-def greet(name: str = "Guest"):
-    return {"message": f"Hello! {name}"}
-
-@app.get("/jobs/{job_id}")
-def get_job(job_id: int, details: bool = False):
-    return {"job_id": job_id, "details": details}
-
 @app.post("/uploads")
 def upload_video(file: UploadFile):
     upload_id = uuid4().hex
@@ -73,6 +65,11 @@ def create_thumbnail(upload_id: UUID):
         raise HTTPException(status_code=409, detail="Thumbnail already exists")
     except subprocess.CalledProcessError:
         raise HTTPException(status_code=500, detail="Thumbnail generation failed")
+    except subprocess.TimeoutExpired:
+        raise HTTPException(status_code=500, detail="Thumbnail generation timed out")
+    
+    if not thumbnail_path.is_file() or thumbnail_path.stat().st_size <= 0:
+        raise HTTPException(status_code=500, detail="FFmpeg did not produce a thumbnail")
 
     return {"upload_id": upload_id.hex, "thumbnail_filename": thumbnail_path.name}
 
