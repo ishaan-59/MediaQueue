@@ -71,6 +71,8 @@ def create_thumbnail(upload_id: UUID):
         raise HTTPException(status_code=404, detail="Upload not found")
     except FileExistsError:
         raise HTTPException(status_code=409, detail="Thumbnail already exists")
+    except subprocess.CalledProcessError:
+        raise HTTPException(status_code=500, detail="Thumbnail generation failed")
 
     return {"upload_id": upload_id.hex, "thumbnail_filename": thumbnail_path.name}
 
