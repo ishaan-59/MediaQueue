@@ -2,8 +2,12 @@ from fastapi import FastAPI, UploadFile, HTTPException
 from fastapi.responses import FileResponse
 from uuid import uuid4, UUID
 from pathlib import Path
+from pydantic import BaseModel
+from psycopg.rows import dict_row
 import shutil
 import subprocess
+import os
+import psycopg
 
 UPLOAD_DIR = Path(__file__).resolve().parent / "data" / "uploads"
 UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
@@ -12,6 +16,7 @@ THUMBNAIL_DIR = Path(__file__).resolve().parent / "data" / "thumbnails"
 THUMBNAIL_DIR.mkdir(parents=True, exist_ok=True)
 
 app = FastAPI()
+
 
 @app.get("/health")
 def health():
@@ -84,3 +89,38 @@ def get_thumbnail(upload_id: UUID):
         path=thumbnail_path,
         media_type="image/jpeg",
     )
+
+def enqueue_thumbnail(upload_id: UUID):
+    job_id = uuid4()
+    with psycopg.connect(os.environ["DATABASE_URL"]) as conn:
+        conn.execute("INSERT INTO jobs (job_id, upload_id) VALUES (%s, %s)", (job_id, upload_id))
+    return job_id
+
+class ThumbnailJobRequest(BaseModel):
+    upload_id: UUID
+
+@app.post("/jobs", status_code=202)
+def create_job(request: ThumbnailJobRequest):
+    video_path = UPLOAD_DIR / request.upload_id.hex
+
+    if not video_path.is_file():
+        raise HTTPException(status_code=404, detail="Upload not found")
+    
+    job_id = enqueue_thumbnail(request.upload_id)
+
+    return {"job_id": job_id, "status": "queued"}
+
+@app.get("/jobs/{job_id}")
+def get_job(job_id: UUID):
+    query = """
+    SELECT job_id, upload_id, status, created_at, error
+    FROM jobs
+    WHERE job_id = %s
+    """
+    with psycopg.connect(os.environ["DATABASE_URL"], row_factory=dict_row) as conn:
+        row = conn.execute(query, (job_id,)).fetchone()
+
+    if row == None:
+        raise HTTPException(status_code = 404, detail = "Job not found")
+
+    return row
