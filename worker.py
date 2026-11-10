@@ -55,6 +55,7 @@ def process_one_job():
         print(f"Job {job_id} failed with {type(exc).__name__}: {exc}")
         if isinstance(exc, subprocess.CalledProcessError):
             print(exc.stderr)
+        finish_job(job_id, "failed", "Thumbnail generation failed")
         
     else:
         finish_job(job_id, "succeeded")
