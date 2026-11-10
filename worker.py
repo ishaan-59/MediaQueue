@@ -1,7 +1,7 @@
 import os
 import psycopg
 import subprocess
-import time()
+import time
 
 from psycopg.rows import dict_row
 from main import generate_thumbnail
@@ -61,3 +61,11 @@ def process_one_job():
 
     return job_id
 
+def main():
+    while True:
+        job_id = process_one_job()
+        if not job_id:
+            time.sleep(2)
+
+if __name__ == "__main__":
+    main()
