@@ -1,126 +1,85 @@
-from fastapi import FastAPI, UploadFile, HTTPException
+from contextlib import asynccontextmanager
+from typing import Annotated
+from uuid import UUID
+
+from fastapi import Depends, FastAPI, HTTPException, Response
 from fastapi.responses import FileResponse
-from uuid import uuid4, UUID
-from pathlib import Path
-from pydantic import BaseModel
-from psycopg.rows import dict_row
-import shutil
-import subprocess
-import os
-import psycopg
+from starlette.datastructures import UploadFile
 
-UPLOAD_DIR = Path(__file__).resolve().parent / "data" / "uploads"
-UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
+from api import legacy, service
+from api.http import UPLOAD_BODY, artifact_storage, database_url, install_error_handlers, thumbnail_wait_seconds, upload_file
+from api.models import JobAccepted, JobRequest, JobStatus, LegacyThumbnail, LegacyUpload
+from api.routes import router, submissions
+from api.telemetry import TimingMiddleware
+from legacy_paths import THUMBNAIL_DIR, UPLOAD_DIR
+from telemetry import close_process_recorder
 
-THUMBNAIL_DIR = Path(__file__).resolve().parent / "data" / "thumbnails"
-THUMBNAIL_DIR.mkdir(parents=True, exist_ok=True)
 
-app = FastAPI()
+@asynccontextmanager
+async def lifespan(app):
+    try:
+        yield
+    finally:
+        close_process_recorder()
+
+
+app = FastAPI(title="MediaQueue", description="Local structured media workflows and official artifact retrieval.", lifespan=lifespan)
+install_error_handlers(app)
+app.add_middleware(TimingMiddleware)
+app.include_router(router)
 
 
 @app.get("/health")
 def health():
     return {"status": "ok"}
 
+
 @app.get("/")
 def welcome():
     return {"message": "functional"}
 
-@app.post("/uploads")
-def upload_video(file: UploadFile):
-    upload_id = uuid4().hex
-    destination = UPLOAD_DIR / upload_id
 
-    with destination.open("xb") as output:
-        shutil.copyfileobj(file.file, output)
-
-    return {"filename": file.filename, "upload_id": upload_id,"content_type": file.content_type}
+@app.post("/uploads", response_model=LegacyUpload, tags=["compatibility"], openapi_extra=UPLOAD_BODY)
+def upload_video(file: Annotated[UploadFile, Depends(upload_file)]):
+    source = service.register_upload(database_url(), artifact_storage(), file.file, legacy=True)
+    return {"upload_id": source["artifact_id"].hex, "filename": file.filename, "content_type": file.content_type}
 
 
-def generate_thumbnail(upload_id: str):
-    file_ = UPLOAD_DIR / upload_id
-
-    if not file_.is_file():
-        raise FileNotFoundError("Upload not found.")
-    
-    OUTPUT_PATH = THUMBNAIL_DIR / f"{upload_id}.jpg"
-
-    if OUTPUT_PATH.exists():
-        raise FileExistsError("Thumbnail already exists")
-
-    command = ["ffmpeg", "-n", "-ss", "1", "-i", str(file_), "-frames:v", "1", "-update", "1", str(OUTPUT_PATH)]
-
-    subprocess.run(
-        command,
-        check=True,
-        capture_output=True,
-        text=True,
-        timeout=30
-    )
-
-    return OUTPUT_PATH
-
-@app.post("/uploads/{upload_id}/thumbnail")
+@app.post("/uploads/{upload_id}/thumbnail", response_model=LegacyThumbnail, tags=["compatibility"])
 def create_thumbnail(upload_id: UUID):
-    try:
-        thumbnail_path = generate_thumbnail(upload_id.hex)
-    except FileNotFoundError:
-        raise HTTPException(status_code=404, detail="Upload not found")
-    except FileExistsError:
-        raise HTTPException(status_code=409, detail="Thumbnail already exists")
-    except subprocess.CalledProcessError:
-        raise HTTPException(status_code=500, detail="Thumbnail generation failed")
-    except subprocess.TimeoutExpired:
-        raise HTTPException(status_code=500, detail="Thumbnail generation timed out")
-    
-    if not thumbnail_path.is_file() or thumbnail_path.stat().st_size <= 0:
-        raise HTTPException(status_code=500, detail="FFmpeg did not produce a thumbnail")
+    """Submit or join a one-second thumbnail workflow and wait for its result."""
+    wait = thumbnail_wait_seconds()
+    db, storage = database_url(), artifact_storage()
+    job = legacy.enqueue_thumbnail(db, storage, UPLOAD_DIR, THUMBNAIL_DIR, upload_id)
+    if job["status"] == "succeeded":
+        raise HTTPException(409, "Thumbnail already exists")
+    legacy.wait_for_thumbnail(db, storage, job["job_id"], wait)
+    return {"upload_id": upload_id.hex, "thumbnail_filename": f"{upload_id.hex}.jpg"}
 
-    return {"upload_id": upload_id.hex, "thumbnail_filename": thumbnail_path.name}
 
-@app.get("/uploads/{upload_id}/thumbnail")
+@app.get("/uploads/{upload_id}/thumbnail", response_class=FileResponse, tags=["compatibility"],
+         responses={200: {"content": {"image/jpeg": {"schema": {"type": "string", "format": "binary"}}}}})
 def get_thumbnail(upload_id: UUID):
-    thumbnail_path = THUMBNAIL_DIR / f"{upload_id.hex}.jpg"
+    path = legacy.historical_thumbnail(THUMBNAIL_DIR, upload_id)
+    if path is None:
+        path = legacy.get_thumbnail_path(database_url(), artifact_storage(), upload_id)
+    return FileResponse(path, media_type="image/jpeg", headers={"X-Content-Type-Options": "nosniff"})
 
-    if not thumbnail_path.is_file():
-        raise HTTPException(status_code=404, detail="Thumbnail not found")
-    
-    return FileResponse(
-        path=thumbnail_path,
-        media_type="image/jpeg",
-    )
 
-def enqueue_thumbnail(upload_id: UUID):
-    job_id = uuid4()
-    with psycopg.connect(os.environ["DATABASE_URL"]) as conn:
-        conn.execute("INSERT INTO jobs (job_id, upload_id) VALUES (%s, %s)", (job_id, upload_id))
-    return job_id
+@submissions.post("/jobs", status_code=202, response_model=JobAccepted, tags=["compatibility"])
+def create_job(request: JobRequest, response: Response):
+    db = database_url()
+    if request.operation != "thumbnail":
+        legacy.check_upload(db, UPLOAD_DIR, request.upload_id)
+        raise HTTPException(501, f"The {request.operation} worker handler is still being implemented")
+    job = legacy.enqueue_thumbnail(db, artifact_storage(), UPLOAD_DIR, THUMBNAIL_DIR, request.upload_id)
+    response.headers["Location"] = f"/jobs/{job['job_id']}"
+    return job
 
-class ThumbnailJobRequest(BaseModel):
-    upload_id: UUID
 
-@app.post("/jobs", status_code=202)
-def create_job(request: ThumbnailJobRequest):
-    video_path = UPLOAD_DIR / request.upload_id.hex
-
-    if not video_path.is_file():
-        raise HTTPException(status_code=404, detail="Upload not found")
-    
-    job_id = enqueue_thumbnail(request.upload_id)
-
-    return {"job_id": job_id, "status": "queued"}
-
-@app.get("/jobs/{job_id}")
+@app.get("/jobs/{job_id}", response_model=JobStatus, tags=["compatibility"])
 def get_job(job_id: UUID):
-    query = """
-    SELECT job_id, upload_id, status, created_at, error
-    FROM jobs
-    WHERE job_id = %s
-    """
-    with psycopg.connect(os.environ["DATABASE_URL"], row_factory=dict_row) as conn:
-        row = conn.execute(query, (job_id,)).fetchone()
+    return legacy.get_job_status(database_url(), job_id)
 
-    if row == None:
-        raise HTTPException(status_code = 404, detail = "Job not found")
 
-    return row
+app.include_router(submissions)
